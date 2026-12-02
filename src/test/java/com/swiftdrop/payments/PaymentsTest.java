@@ -234,7 +234,17 @@ class PaymentsTest extends IntegrationTest {
 
     @Test
     void theGatewayCheckApprovesOnlyTestCardsAndChargesNothing() throws Exception {
-        Cookie customer = registerCustomer(uniqueEmail(), uniquePhone());
+        // Ensure unrelated payment rows already exist in the shared database before running card-check.
+        Cookie otherCustomer = registerCustomer(uniqueEmail(), uniquePhone());
+        book(otherCustomer, "ONLINE");
+        onlyPaymentId(otherCustomer);
+
+        String email = uniqueEmail();
+        Cookie customer = registerCustomer(email, uniquePhone());
+        UUID customerId = jdbc.queryForObject("SELECT id FROM identity.users WHERE email = ?", UUID.class, email);
+        long paymentsBefore = jdbc.queryForObject("SELECT count(*) FROM payments.payments", Long.class);
+        long feePaymentsBefore = jdbc.queryForObject("SELECT count(*) FROM delivery.fee_payments", Long.class);
+        assertThat(paymentsBefore).isGreaterThanOrEqualTo(1L);
 
         postJson(PAYMENTS + "/card-check", card("4242 4242 4242 4242"), customer)
                 .andExpect(status().isOk())
@@ -246,7 +256,12 @@ class PaymentsTest extends IntegrationTest {
         postJson(PAYMENTS + "/card-check", card("4111 1111 1111 1111"), customer)
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.fieldErrors.cardNumber").value("Use a test card, like 4242 4242 4242 4242."));
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM payments.payments", Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payments.payments WHERE customer_id = ?", Long.class,
+                customerId)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payments.payments", Long.class))
+                .isEqualTo(paymentsBefore);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM delivery.fee_payments", Long.class))
+                .isEqualTo(feePaymentsBefore);
     }
 
     @Test
