@@ -1,7 +1,6 @@
 
 package com.swiftdrop.notifications.internal.messaging;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.swiftdrop.delivery.ParcelStatusChanged;
 import com.swiftdrop.infrastructure.messaging.RabbitMessagingConstants;
 import com.swiftdrop.notifications.internal.application.ParcelNotificationService;
@@ -13,6 +12,7 @@ import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
+import tools.jackson.databind.json.JsonMapper;
 
 @Component
 @ConditionalOnProperty(
@@ -26,14 +26,14 @@ public class ParcelNotificationConsumer {
     private static final Logger log =
             LoggerFactory.getLogger(ParcelNotificationConsumer.class);
 
-    private final ObjectMapper objectMapper;
+    private final JsonMapper jsonMapper;
     private final ParcelNotificationService notificationService;
 
     public ParcelNotificationConsumer(
-            ObjectMapper objectMapper,
+            JsonMapper jsonMapper,
             ParcelNotificationService notificationService) {
 
-        this.objectMapper = objectMapper;
+        this.jsonMapper = jsonMapper;
         this.notificationService = notificationService;
     }
 
@@ -44,7 +44,7 @@ public class ParcelNotificationConsumer {
     public void consume(Message message) throws Exception {
 
         try {
-            ParcelStatusChanged event = objectMapper.readValue(
+            ParcelStatusChanged event = jsonMapper.readValue(
                     message.getBody(),
                     ParcelStatusChanged.class
             );
