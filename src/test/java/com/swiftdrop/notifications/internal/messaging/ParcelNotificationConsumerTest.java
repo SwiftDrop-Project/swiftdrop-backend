@@ -1,13 +1,13 @@
 
 package com.swiftdrop.notifications.internal.messaging;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.swiftdrop.delivery.ParcelStatusChanged;
 import com.swiftdrop.notifications.internal.application.ParcelNotificationService;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.charset.StandardCharsets;
 
@@ -20,7 +20,7 @@ class ParcelNotificationConsumerTest {
     @Test
     void validEventIsForwardedToService() throws Exception {
 
-        ObjectMapper mapper = mock(ObjectMapper.class);
+        JsonMapper mapper = mock(JsonMapper.class);
         ParcelNotificationService service =
                 mock(ParcelNotificationService.class);
 
@@ -49,7 +49,7 @@ class ParcelNotificationConsumerTest {
     @Test
     void processingFailurePropagates() throws Exception {
 
-        ObjectMapper mapper = mock(ObjectMapper.class);
+        JsonMapper mapper = mock(JsonMapper.class);
         ParcelNotificationService service =
                 mock(ParcelNotificationService.class);
 
