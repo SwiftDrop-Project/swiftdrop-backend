@@ -7,6 +7,7 @@ import com.swiftdrop.shared.error.NotFoundException;
 import com.swiftdrop.shared.error.TooManyRequestsException;
 import com.swiftdrop.shared.web.PageResponse;
 import com.swiftdrop.webhooks.internal.domain.DeliveryStatus;
+import com.swiftdrop.webhooks.internal.domain.RetryPolicy;
 import com.swiftdrop.webhooks.internal.domain.WebhookDelivery;
 import com.swiftdrop.webhooks.internal.domain.WebhookEventType;
 import com.swiftdrop.webhooks.internal.domain.WebhookSubscription;
@@ -117,18 +118,36 @@ public class WebhookDeliveryService {
     }
 
     /**
-     * Sends one of the merchant's FAILED deliveries again: 404 for another merchant's, 409 if it isn't FAILED, and
-     * 429 with Retry-After until {@link #cooldown} after its last attempt (an old failure can be retried at once; one
-     * that just failed again can't be retried in a loop). Admin retries have no cooldown.
+     * Sends one of the merchant's FAILED deliveries again: 404 for another merchant's, 409 NOT_RETRYABLE if it isn't
+     * FAILED, 409 RETRY_LIMIT_REACHED after {@link RetryPolicy#MERCHANT_RETRY_LIMIT} merchant retries (test pings
+     * too), then 429 with Retry-After until {@link #cooldown} after its last attempt (an old failure can be retried at
+     * once; one that just failed again can't be retried in a loop). The limit comes before the cooldown: waiting
+     * would not help. Admin retries have no cooldown and neither use nor restore the merchant's retries.
      */
     @Transactional
     public WebhookDeliveryResponse retry(UUID merchantId, UUID deliveryId) {
         WebhookDelivery delivery = deliveries.findByIdAndMerchantId(deliveryId, merchantId)
                 .orElseThrow(() -> new NotFoundException(ErrorCode.NOT_FOUND));
-        if (delivery.getStatus() == DeliveryStatus.FAILED) {
-            requireCooldownOver(delivery.getUpdatedAt(), clock.instant());
+        requireMerchantRetryAllowed(delivery);
+        Instant now = clock.instant();
+        requireCooldownOver(delivery.getUpdatedAt(), now);
+        if (deliveries.resetForMerchantRetry(deliveryId, merchantId, RetryPolicy.MERCHANT_RETRY_LIMIT, now) == 0) {
+            // another request changed it since it was read: say why with the row as it is now
+            deliveries.findById(deliveryId).ifPresent(WebhookDeliveryService::requireMerchantRetryAllowed);
+            throw new ConflictException(ErrorCode.WEBHOOK_DELIVERY_NOT_RETRYABLE);
         }
-        return WebhookDeliveryResponse.from(reset(deliveryId));
+        return WebhookDeliveryResponse.from(
+                deliveries.findById(deliveryId).orElseThrow(() -> new NotFoundException(ErrorCode.NOT_FOUND)));
+    }
+
+    /** 409 when the delivery isn't FAILED, or the merchant has used all their retries of it. */
+    private static void requireMerchantRetryAllowed(WebhookDelivery delivery) {
+        if (delivery.getStatus() != DeliveryStatus.FAILED) {
+            throw new ConflictException(ErrorCode.WEBHOOK_DELIVERY_NOT_RETRYABLE);
+        }
+        if (delivery.getMerchantRetryCount() >= RetryPolicy.MERCHANT_RETRY_LIMIT) {
+            throw new ConflictException(ErrorCode.WEBHOOK_RETRY_LIMIT_REACHED);
+        }
     }
 
     /** 429 TOO_MANY_REQUESTS, with the seconds left, while {@code since + cooldown} is still in the future. */
@@ -166,7 +185,7 @@ public class WebhookDeliveryService {
                 AdminWebhookDeliveryResponse::from);
     }
 
-    /** The same retry for any merchant's delivery. */
+    /** The same retry for any merchant's delivery, without the merchant's limit and without counting it. */
     @Transactional
     public AdminWebhookDeliveryResponse adminRetry(UUID adminId, UUID deliveryId) {
         if (!deliveries.existsById(deliveryId)) {

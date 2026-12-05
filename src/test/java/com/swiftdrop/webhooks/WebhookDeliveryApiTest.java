@@ -669,6 +669,79 @@ class WebhookDeliveryApiTest extends IntegrationTest {
                 .andExpect(jsonPath("$.code").value("WEBHOOK_DELIVERY_NOT_RETRYABLE"));
         retry(merchant, succeeded).andExpect(status().isConflict());
         assertThat(statusOf(succeeded)).isEqualTo("SUCCEEDED");
+        assertThat(retryCountOf(pending)).isZero();
+        assertThat(retryCountOf(succeeded)).isZero();
+    }
+
+    // ---------- merchant retry limit ----------
+
+    @Test
+    void aMerchantCanRetryADeliveryThreeTimes() throws Exception {
+        Cookie merchant = approvedMerchant();
+        UUID delivery = delivery(subscribe(merchant), Instant.now());
+
+        for (int retries = 1; retries <= 3; retries++) {
+            failedLongAgo(delivery);
+            retry(merchant, delivery).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("PENDING"));
+            assertThat(retryCountOf(delivery)).isEqualTo(retries);
+        }
+    }
+
+    @Test
+    void theFourthMerchantRetryIsRefused() throws Exception {
+        Cookie merchant = approvedMerchant();
+        UUID delivery = delivery(subscribe(merchant), Instant.now());
+        failedLongAgo(delivery);
+        setRetryCount(delivery, 3);
+
+        retry(merchant, delivery).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("WEBHOOK_RETRY_LIMIT_REACHED"));
+        assertThat(statusOf(delivery)).isEqualTo("FAILED");
+        assertThat(retryCountOf(delivery)).isEqualTo(3);
+    }
+
+    @Test
+    void theLimitComesBeforeTheCooldown() throws Exception {
+        Cookie merchant = approvedMerchant();
+        UUID delivery = delivery(subscribe(merchant), Instant.now());
+        markFailed(delivery); // its last attempt was just now: the cooldown would still run
+        setRetryCount(delivery, 3);
+
+        retry(merchant, delivery).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("WEBHOOK_RETRY_LIMIT_REACHED"));
+    }
+
+    @Test
+    void aFailedTestPingRetryCounts() throws Exception {
+        Cookie merchant = approvedMerchant();
+        UUID ping = delivery(subscribe(merchant), WebhookEventType.WEBHOOK_PING, Instant.now());
+        failedLongAgo(ping);
+
+        retry(merchant, ping).andExpect(status().isOk());
+        assertThat(retryCountOf(ping)).isEqualTo(1);
+    }
+
+    @Test
+    void adminRetriesDontUseOrRestoreTheMerchantsRetries() throws Exception {
+        Cookie merchant = approvedMerchant();
+        UUID delivery = delivery(subscribe(merchant), Instant.now());
+        failedLongAgo(delivery);
+        setRetryCount(delivery, 3);
+
+        mvc.perform(post(ADMIN_PATH + "/" + delivery + "/retry").cookie(loginAsAdmin()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PENDING"));
+        assertThat(retryCountOf(delivery)).isEqualTo(3);
+
+        failedLongAgo(delivery);
+        retry(merchant, delivery).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("WEBHOOK_RETRY_LIMIT_REACHED"));
+
+        setRetryCount(delivery, 0);
+        mvc.perform(post(ADMIN_PATH + "/" + delivery + "/retry").cookie(loginAsAdmin()))
+                .andExpect(status().isOk());
+        assertThat(retryCountOf(delivery)).isZero();
     }
 
     @Test
@@ -681,6 +754,7 @@ class WebhookDeliveryApiTest extends IntegrationTest {
                 .andExpect(jsonPath("$.code").value("NOT_FOUND"));
         retry(approvedMerchant(), UUID.randomUUID()).andExpect(status().isNotFound());
         assertThat(statusOf(delivery)).isEqualTo("FAILED");
+        assertThat(retryCountOf(delivery)).isZero();
     }
 
     // ---------- admin ----------
@@ -819,6 +893,21 @@ class WebhookDeliveryApiTest extends IntegrationTest {
     private void markSucceeded(UUID id) {
         jdbc.update("update webhooks.deliveries set status = 'SUCCEEDED', attempts = 1, last_status_code = 200,"
                 + " next_attempt_at = null, delivered_at = now() where id = ?", id);
+    }
+
+    /** FAILED, with its last attempt a minute ago (past the cooldown). */
+    private void failedLongAgo(UUID id) {
+        markFailed(id);
+        jdbc.update("update webhooks.deliveries set updated_at = now() - interval '60 seconds' where id = ?", id);
+    }
+
+    private void setRetryCount(UUID id, int count) {
+        jdbc.update("update webhooks.deliveries set merchant_retry_count = ? where id = ?", count, id);
+    }
+
+    private int retryCountOf(UUID id) {
+        return jdbc.queryForObject("select merchant_retry_count from webhooks.deliveries where id = ?",
+                Integer.class, id);
     }
 
     private String statusOf(UUID id) {

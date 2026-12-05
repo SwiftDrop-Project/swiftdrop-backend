@@ -77,6 +77,9 @@ public enum ErrorCode {
                         "You can have up to 5 active webhooks. Turn one off before adding another."),
         /** Webhooks: retrying a delivery that is not FAILED. */
         WEBHOOK_DELIVERY_NOT_RETRYABLE(HttpStatus.CONFLICT, "Only failed deliveries can be sent again."),
+        /** Webhooks: a merchant's 4th retry of one delivery (admin retries are not limited). */
+        WEBHOOK_RETRY_LIMIT_REACHED(HttpStatus.CONFLICT,
+                        "You can retry a delivery up to 3 times. Contact support if it still fails."),
         /**
          * Webhooks: another active subscription of the same merchant already uses this
          * callback URL.
