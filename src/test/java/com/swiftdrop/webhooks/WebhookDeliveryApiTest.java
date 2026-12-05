@@ -621,6 +621,8 @@ class WebhookDeliveryApiTest extends IntegrationTest {
                 .andExpect(jsonPath("$.id").value(delivery.toString()))
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andExpect(jsonPath("$.attempts").value(0))
+                .andExpect(jsonPath("$.merchantRetries").value(1))
+                .andExpect(jsonPath("$.merchantRetriesLeft").value(2))
                 .andExpect(jsonPath("$.nextAttemptAt").isNotEmpty())
                 .andExpect(jsonPath("$.lastStatusCode").value(503))   // kept until the next attempt
                 .andExpect(jsonPath("$.lastError").value("HTTP_503"));
@@ -683,9 +685,34 @@ class WebhookDeliveryApiTest extends IntegrationTest {
         for (int retries = 1; retries <= 3; retries++) {
             failedLongAgo(delivery);
             retry(merchant, delivery).andExpect(status().isOk())
-                    .andExpect(jsonPath("$.status").value("PENDING"));
+                    .andExpect(jsonPath("$.status").value("PENDING"))
+                    .andExpect(jsonPath("$.merchantRetries").value(retries))
+                    .andExpect(jsonPath("$.merchantRetriesLeft").value(3 - retries));
             assertThat(retryCountOf(delivery)).isEqualTo(retries);
         }
+    }
+
+    @Test
+    void listsShowTheMerchantsRetriesLeft() throws Exception {
+        Cookie merchant = approvedMerchant();
+        String subscription = subscribe(merchant);
+        UUID usedUp = delivery(subscription, Instant.now().minusSeconds(10));
+        UUID fresh = delivery(subscription, Instant.now());
+        failedLongAgo(usedUp);
+        setRetryCount(usedUp, 3);
+
+        mvc.perform(get(PATH + "/" + subscription + "/deliveries").cookie(merchant))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].id", contains(fresh.toString(), usedUp.toString())))
+                .andExpect(jsonPath("$.content[0].merchantRetries").value(0))
+                .andExpect(jsonPath("$.content[0].merchantRetriesLeft").value(3))
+                .andExpect(jsonPath("$.content[1].merchantRetries").value(3))
+                .andExpect(jsonPath("$.content[1].merchantRetriesLeft").value(0));
+        mvc.perform(get(PATH + "/deliveries?search=" + usedUp).cookie(merchant))
+                .andExpect(jsonPath("$.content[0].merchantRetriesLeft").value(0));
+        mvc.perform(get(ADMIN_PATH + "?search=" + usedUp).cookie(loginAsAdmin()))
+                .andExpect(jsonPath("$.content[0].merchantRetries").value(3))
+                .andExpect(jsonPath("$.content[0].merchantRetriesLeft").value(0));
     }
 
     @Test
@@ -816,6 +843,8 @@ class WebhookDeliveryApiTest extends IntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andExpect(jsonPath("$.attempts").value(0))
+                .andExpect(jsonPath("$.merchantRetries").value(0))
+                .andExpect(jsonPath("$.merchantRetriesLeft").value(3))
                 .andExpect(jsonPath("$.merchantId").value(merchantOf(subscription).toString()));
 
         mvc.perform(post(ADMIN_PATH + "/" + delivery + "/retry").cookie(admin))

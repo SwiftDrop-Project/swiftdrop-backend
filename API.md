@@ -89,6 +89,7 @@ Change it in the same PR as the code, and tell the frontend team.
 | 409 | `FEE_COLLECTION_NOT_ALLOWED` | Delivery (`DeliveryApi.recordFeeCollection` / `recordOnlinePayment`): the fee isn't paid that way, or the parcel isn't at its collection status |
 | 409 | `WEBHOOK_LIMIT_REACHED` | Webhooks: creating or turning on a 6th active subscription |
 | 409 | `WEBHOOK_DELIVERY_NOT_RETRYABLE` | Webhooks: retrying a delivery that is not `FAILED` |
+| 409 | `WEBHOOK_RETRY_LIMIT_REACHED` | Webhooks: a merchant's 4th retry of one delivery (admin retries are not limited) |
 | 409 | `WEBHOOK_URL_IN_USE` | Webhooks: another of your active subscriptions already uses this callback URL |
 | 409 | `WEBHOOK_CHANGED` | Webhooks: someone else changed the same subscription at the same moment (e.g. two tabs); nothing was saved |
 | 409 | `ACCOUNT_REMOVED` | An admin action or password action on a removed account |
@@ -124,6 +125,7 @@ Messages of the new codes (show them as-is):
 | `FEE_COLLECTION_NOT_ALLOWED` | The delivery fee for this parcel can't be collected now. |
 | `WEBHOOK_LIMIT_REACHED` | You can have up to 5 active webhooks. Turn one off before adding another. |
 | `WEBHOOK_DELIVERY_NOT_RETRYABLE` | Only failed deliveries can be sent again. |
+| `WEBHOOK_RETRY_LIMIT_REACHED` | You can retry a delivery up to 3 times. Contact support if it still fails. |
 | `WEBHOOK_URL_IN_USE` | You already have a webhook for this address. Add the events to it instead. |
 | `WEBHOOK_CHANGED` | This webhook was just changed somewhere else. Refresh and try again. |
 | `CANNOT_CHANGE_OWN_ACCOUNT` (409) | You can't block your own account. |
@@ -1022,7 +1024,8 @@ The secret is never in this shape. The create and rotate responses add it once:
 {
   "id": "uuid", "subscriptionId": "uuid", "eventId": "uuid", "eventType": "parcel.delivered",
   "trackingNumber": "SD2611004817", "merchantOrderRef": "TECH-ORD-1001",
-  "status": "PENDING", "attempts": 1, "lastStatusCode": 500, "lastError": "HTTP_500",
+  "status": "PENDING", "attempts": 1, "merchantRetries": 0, "merchantRetriesLeft": 3,
+  "lastStatusCode": 500, "lastError": "HTTP_500",
   "nextAttemptAt": "2026-11-13T09:16:00Z", "createdAt": "2026-11-13T09:15:00Z", "deliveredAt": null
 }
 ```
@@ -1033,6 +1036,9 @@ The secret is never in this shape. The create and rotate responses add it once:
   private address or couldn't be resolved; nothing was sent) or `SUBSCRIPTION_INACTIVE` (the subscription was turned
   off before it was sent; not counted as an attempt). The merchant's response body is never stored.
 - `nextAttemptAt` is `null` unless `status` is `PENDING`.
+- `merchantRetries`: how many times the merchant retried this delivery (0-3); `merchantRetriesLeft`: how many
+  retries they still have. Automatic and admin retries change neither, and they are never reset. Show the Retry
+  button only when `status` is `FAILED` and `merchantRetriesLeft` is more than 0.
 
 ### Endpoints
 
@@ -1046,9 +1052,9 @@ The secret is never in this shape. The create and rotate responses add it once:
 | `POST /merchant/webhooks/{id}/test` | Queue a `webhook.ping` for this subscription, sent within seconds and tried once (202, delivery). Also works while it is turned off, so a URL can be checked before turning it on. If a ping for it is still waiting to be sent, that one is returned (202) instead of queuing another. A new ping only 10 seconds after the previous one (see "Limits") | 404; 429 `TOO_MANY_REQUESTS` |
 | `GET /merchant/webhooks/{id}/deliveries?status=&eventType=&search=&from=&to=&page=0&size=20` | Delivery history of one subscription, newest first (page of deliveries). Optional filters: `status`, `eventType`, `search`, `from`, `to` (see "Searching deliveries") | 400 `status`, `eventType`, `search`, `from`, `to`, `page`, `size` (1-100); 404 |
 | `GET /merchant/webhooks/deliveries?status=&eventType=&search=&from=&to=&page=0&size=20` | All your deliveries, from every subscription (active or turned off), newest first (page of deliveries; `subscriptionId` says which one). Same optional filters. `search=<parcel id>` gives every message sent about that parcel, e.g. for an order's details. Only your own deliveries are ever searched | 400 `status`, `eventType`, `search`, `from`, `to`, `page`, `size` (1-100) |
-| `POST /merchant/webhooks/deliveries/{id}/retry` | Send a `FAILED` delivery again, with a new set of attempts (one for a test ping): `PENDING`, `attempts: 0`, due now; `lastStatusCode`/`lastError` keep the old values until the next attempt (delivery). A parcel delivery of a turned-off subscription fails again with `SUBSCRIPTION_INACTIVE`: turn the subscription on first. Only 10 seconds after the delivery's last attempt (see "Limits") | 404; 409 `WEBHOOK_DELIVERY_NOT_RETRYABLE`; 429 `TOO_MANY_REQUESTS` |
+| `POST /merchant/webhooks/deliveries/{id}/retry` | Send a `FAILED` delivery again, with a new set of attempts (one for a test ping): `PENDING`, `attempts: 0`, due now; `lastStatusCode`/`lastError` keep the old values until the next attempt (delivery). A parcel delivery of a turned-off subscription fails again with `SUBSCRIPTION_INACTIVE`: turn the subscription on first. At most 3 retries per delivery, test pings included (`merchantRetries` goes up by 1); only 10 seconds after the delivery's last attempt (see "Limits"). Errors are checked in this order: 404, 409 `WEBHOOK_DELIVERY_NOT_RETRYABLE`, 409 `WEBHOOK_RETRY_LIMIT_REACHED`, 429 | 404; 409 `WEBHOOK_DELIVERY_NOT_RETRYABLE`, `WEBHOOK_RETRY_LIMIT_REACHED`; 429 `TOO_MANY_REQUESTS` |
 | `GET /admin/webhooks/deliveries?status=FAILED&merchantId=&eventType=&search=&from=&to=&page=0&size=20` | ADMIN: every merchant's deliveries, newest first (page of deliveries, each with `merchantId`). Optional filters: `status`, `merchantId`, `eventType`, `search`, `from`, `to` | 400 `status`, `eventType`, `search`, `from`, `to`, `page`, `size` |
-| `POST /admin/webhooks/deliveries/{id}/retry` | ADMIN: same as the merchant retry | 404; 409 `WEBHOOK_DELIVERY_NOT_RETRYABLE` |
+| `POST /admin/webhooks/deliveries/{id}/retry` | ADMIN: same as the merchant retry, without the merchant's limit or cooldown; it doesn't change `merchantRetries` (neither uses nor gives back the merchant's retries) | 404; 409 `WEBHOOK_DELIVERY_NOT_RETRYABLE` |
 
 Another merchant's subscription or delivery answers 404, never 403. A merchant has at most 5 active subscriptions.
 Delivery lists are newest first (`createdAt`, then `id`, both descending) and never include the payload.
@@ -1059,6 +1065,10 @@ Delivery lists are newest first (`createdAt`, then `id`, both descending) and ne
   still waiting, the same one is returned (202), as above.
 - **Retry:** a `FAILED` delivery only 10 seconds after its last attempt. An older failure can be retried at once. A
   delivery that isn't `FAILED` is still `409 WEBHOOK_DELIVERY_NOT_RETRYABLE`.
+- **Retries per delivery:** a merchant can retry one delivery at most 3 times (test pings included); the 4th is
+  `409 WEBHOOK_RETRY_LIMIT_REACHED`, also during the 10 seconds (waiting won't help). Two retries at the same
+  moment can't go past the limit. Each retry starts a new set of automatic attempts (up to 6 for a parcel event,
+  1 for a test ping), so 3 retries can mean up to 18 more requests to the merchant's URL.
 - **Per merchant:** at most 30 tests and retries a minute, all subscriptions together.
 - Admin retries are not limited. The numbers are settings: `SWIFTDROP_WEBHOOKS_COOLDOWN_SECONDS` (default 10, 0 turns
   the cooldown off) and `SWIFTDROP_WEBHOOKS_ACTIONS_PER_MINUTE` (default 30).
@@ -1126,8 +1136,8 @@ parsing), compare it with the signature in constant time, and reject timestamps 
 - A 2xx answer within 10 seconds counts as delivered. Redirects are not followed.
 - 408, 429, 5xx, timeouts, connection errors and `URL_NOT_ALLOWED` are retried: right away, then after 1 min, 5 min,
   15 min, 1 h and 6 h (6 attempts in all).
-- Any other 4xx or a 3xx, or the 6th failed attempt, makes the delivery `FAILED`. The merchant or an admin can retry
-  it.
+- Any other 4xx or a 3xx, or the 6th failed attempt, makes the delivery `FAILED`. The merchant (at most 3 times per
+  delivery) or an admin can retry it.
 - A test ping (`webhook.ping`) is tried once: if that attempt fails for any reason, it is `FAILED` at once with its
   `lastStatusCode`/`lastError` (no automatic retries). Send another test, or retry it (one more attempt).
 - Delivery is at-least-once and not ordered: use `id` and `sequence`, as above.
