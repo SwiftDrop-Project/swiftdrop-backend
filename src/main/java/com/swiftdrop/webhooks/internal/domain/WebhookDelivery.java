@@ -68,6 +68,13 @@ public class WebhookDelivery implements Persistable<UUID> {
     @Column(nullable = false)
     private int attempts;
 
+    /**
+     * Retries the merchant asked for (at most {@link RetryPolicy#MERCHANT_RETRY_LIMIT}). Automatic and admin retries
+     * never change it, and it is never reset.
+     */
+    @Column(name = "merchant_retry_count", nullable = false)
+    private int merchantRetryCount;
+
     @Column(name = "next_attempt_at")
     private Instant nextAttemptAt;
 
@@ -102,6 +109,7 @@ public class WebhookDelivery implements Persistable<UUID> {
         delivery.payload = payload;
         delivery.status = DeliveryStatus.PENDING;
         delivery.attempts = 0;
+        delivery.merchantRetryCount = 0;
         delivery.nextAttemptAt = now;
         delivery.createdAt = now;
         delivery.updatedAt = now;
