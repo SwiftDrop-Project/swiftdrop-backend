@@ -621,6 +621,7 @@ class WebhookDeliveryApiTest extends IntegrationTest {
                 .andExpect(jsonPath("$.id").value(delivery.toString()))
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andExpect(jsonPath("$.attempts").value(0))
+                .andExpect(jsonPath("$.totalAttempts").value(6))   // a new round; earlier sends still counted
                 .andExpect(jsonPath("$.merchantRetries").value(1))
                 .andExpect(jsonPath("$.merchantRetriesLeft").value(2))
                 .andExpect(jsonPath("$.nextAttemptAt").isNotEmpty())
@@ -713,6 +714,28 @@ class WebhookDeliveryApiTest extends IntegrationTest {
         mvc.perform(get(ADMIN_PATH + "?search=" + usedUp).cookie(loginAsAdmin()))
                 .andExpect(jsonPath("$.content[0].merchantRetries").value(3))
                 .andExpect(jsonPath("$.content[0].merchantRetriesLeft").value(0));
+    }
+
+    @Test
+    void listsShowTheAttemptsOfTheRoundAndInAll() throws Exception {
+        Cookie merchant = approvedMerchant();
+        String subscription = subscribe(merchant);
+        UUID retried = delivery(subscription, Instant.now().minusSeconds(10));
+        UUID fresh = delivery(subscription, Instant.now());
+        jdbc.update("update webhooks.deliveries set attempts = 2, total_attempts = 8 where id = ?", retried);
+
+        mvc.perform(get(PATH + "/" + subscription + "/deliveries").cookie(merchant))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].id", contains(fresh.toString(), retried.toString())))
+                .andExpect(jsonPath("$.content[0].attempts").value(0))
+                .andExpect(jsonPath("$.content[0].totalAttempts").value(0))
+                .andExpect(jsonPath("$.content[1].attempts").value(2))
+                .andExpect(jsonPath("$.content[1].totalAttempts").value(8));
+        mvc.perform(get(PATH + "/deliveries?search=" + retried).cookie(merchant))
+                .andExpect(jsonPath("$.content[0].totalAttempts").value(8));
+        mvc.perform(get(ADMIN_PATH + "?search=" + retried).cookie(loginAsAdmin()))
+                .andExpect(jsonPath("$.content[0].attempts").value(2))
+                .andExpect(jsonPath("$.content[0].totalAttempts").value(8));
     }
 
     @Test
@@ -843,6 +866,7 @@ class WebhookDeliveryApiTest extends IntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andExpect(jsonPath("$.attempts").value(0))
+                .andExpect(jsonPath("$.totalAttempts").value(6))
                 .andExpect(jsonPath("$.merchantRetries").value(0))
                 .andExpect(jsonPath("$.merchantRetriesLeft").value(3))
                 .andExpect(jsonPath("$.merchantId").value(merchantOf(subscription).toString()));
@@ -909,8 +933,8 @@ class WebhookDeliveryApiTest extends IntegrationTest {
     }
 
     private void markFailed(UUID id) {
-        jdbc.update("update webhooks.deliveries set status = 'FAILED', attempts = 6, last_status_code = 503,"
-                + " last_error = 'HTTP_503', next_attempt_at = null where id = ?", id);
+        jdbc.update("update webhooks.deliveries set status = 'FAILED', attempts = 6, total_attempts = 6,"
+                + " last_status_code = 503, last_error = 'HTTP_503', next_attempt_at = null where id = ?", id);
     }
 
     /** Moves a delivery's creation and last change {@code seconds} into the past (past the cooldown). */

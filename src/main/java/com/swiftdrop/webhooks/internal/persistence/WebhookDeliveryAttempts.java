@@ -20,6 +20,9 @@ import java.util.UUID;
  * is guarded by {@code next_attempt_at = leaseUntil}: if the lease ran out and someone else took the row (or a
  * manual retry reset it), the stale result changes nothing. Times must be in microseconds, like PostgreSQL, for that
  * equality to match.
+ *
+ * <p>{@code attempts} counts the current round (a retry sets it back to 0, so the retry schedule starts again);
+ * {@code total_attempts} counts every send and is never reset. Both grow together here.
  */
 @Repository
 public class WebhookDeliveryAttempts {
@@ -35,19 +38,20 @@ public class WebhookDeliveryAttempts {
 
     private static final String SUCCEEDED = """
             UPDATE webhooks.deliveries
-            SET status = 'SUCCEEDED', attempts = attempts + 1, last_status_code = ?, last_error = NULL,
-                next_attempt_at = NULL, delivered_at = ?, updated_at = ?
+            SET status = 'SUCCEEDED', attempts = attempts + 1, total_attempts = total_attempts + 1,
+                last_status_code = ?, last_error = NULL, next_attempt_at = NULL, delivered_at = ?, updated_at = ?
             WHERE id = ? AND status = 'PENDING' AND next_attempt_at = ?""";
 
     private static final String RETRY_LATER = """
             UPDATE webhooks.deliveries
-            SET attempts = attempts + 1, last_status_code = ?, last_error = ?, next_attempt_at = ?, updated_at = ?
+            SET attempts = attempts + 1, total_attempts = total_attempts + 1, last_status_code = ?, last_error = ?,
+                next_attempt_at = ?, updated_at = ?
             WHERE id = ? AND status = 'PENDING' AND next_attempt_at = ?""";
 
     private static final String FAILED = """
             UPDATE webhooks.deliveries
-            SET status = 'FAILED', attempts = attempts + ?, last_status_code = ?, last_error = ?,
-                next_attempt_at = NULL, updated_at = ?
+            SET status = 'FAILED', attempts = attempts + ?, total_attempts = total_attempts + ?,
+                last_status_code = ?, last_error = ?, next_attempt_at = NULL, updated_at = ?
             WHERE id = ? AND status = 'PENDING' AND next_attempt_at = ?""";
 
     private final JdbcTemplate jdbc;
@@ -82,7 +86,8 @@ public class WebhookDeliveryAttempts {
      */
     public boolean failed(UUID id, Instant leaseUntil, Integer statusCode, String error, boolean countsAsAttempt,
                           Instant now) {
-        return jdbc.update(FAILED, countsAsAttempt ? 1 : 0, code(statusCode), text(error), time(now), id,
+        int sent = countsAsAttempt ? 1 : 0;
+        return jdbc.update(FAILED, sent, sent, code(statusCode), text(error), time(now), id,
                 time(leaseUntil)) == 1;
     }
 
