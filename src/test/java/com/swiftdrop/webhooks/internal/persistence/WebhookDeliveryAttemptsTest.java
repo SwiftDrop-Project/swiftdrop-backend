@@ -1,6 +1,7 @@
 package com.swiftdrop.webhooks.internal.persistence;
 
 import com.swiftdrop.IntegrationTest;
+import com.swiftdrop.webhooks.internal.domain.RetryPolicy;
 import com.swiftdrop.webhooks.internal.domain.WebhookDelivery;
 import com.swiftdrop.webhooks.internal.domain.WebhookEventType;
 import org.junit.jupiter.api.AfterEach;
@@ -112,7 +113,7 @@ class WebhookDeliveryAttemptsTest extends IntegrationTest {
         assertThat(attempts.succeeded(id, LEASE, 204, NOW.plusSeconds(1))).isTrue();
 
         assertThat(row(id)).containsEntry("status", "SUCCEEDED").containsEntry("attempts", 1)
-                .containsEntry("last_status_code", 204).containsEntry("last_error", null)
+                .containsEntry("total_attempts", 1).containsEntry("last_status_code", 204).containsEntry("last_error", null)
                 .containsEntry("next_attempt_at", null);
         assertThat(row(id).get("delivered_at")).isNotNull();
     }
@@ -125,7 +126,8 @@ class WebhookDeliveryAttemptsTest extends IntegrationTest {
         assertThat(attempts.retryLater(id, LEASE, null, "TIMEOUT", next, NOW)).isTrue();
 
         assertThat(row(id)).containsEntry("status", "PENDING").containsEntry("attempts", 1)
-                .containsEntry("last_status_code", null).containsEntry("last_error", "TIMEOUT");
+                .containsEntry("total_attempts", 1).containsEntry("last_status_code", null)
+                .containsEntry("last_error", "TIMEOUT");
         assertThat(nextAttempt(id)).isEqualTo(next);
     }
 
@@ -138,9 +140,10 @@ class WebhookDeliveryAttemptsTest extends IntegrationTest {
         assertThat(attempts.failed(notSent, LEASE, null, "SUBSCRIPTION_INACTIVE", false, NOW)).isTrue();
 
         assertThat(row(sent)).containsEntry("status", "FAILED").containsEntry("attempts", 1)
-                .containsEntry("last_status_code", 404).containsEntry("next_attempt_at", null);
+                .containsEntry("total_attempts", 1).containsEntry("last_status_code", 404)
+                .containsEntry("next_attempt_at", null);
         assertThat(row(notSent)).containsEntry("status", "FAILED").containsEntry("attempts", 0)
-                .containsEntry("last_error", "SUBSCRIPTION_INACTIVE");
+                .containsEntry("total_attempts", 0).containsEntry("last_error", "SUBSCRIPTION_INACTIVE");
     }
 
     @Test
@@ -154,7 +157,7 @@ class WebhookDeliveryAttemptsTest extends IntegrationTest {
         assertThat(attempts.failed(id, LEASE, 400, "HTTP_400", true, NOW)).isFalse();
 
         assertThat(row(id)).containsEntry("status", "PENDING").containsEntry("attempts", 0)
-                .containsEntry("last_error", null);
+                .containsEntry("total_attempts", 0).containsEntry("last_error", null);
     }
 
     @Test
@@ -166,7 +169,149 @@ class WebhookDeliveryAttemptsTest extends IntegrationTest {
         assertThat(attempts.failed(id, LEASE, 500, "HTTP_500", true, NOW)).isFalse();
     }
 
+    // ---------- total attempts ----------
+
+    @Test
+    void theTotalGrowsWithEveryAttemptOfARound() {
+        UUID id = claimedRow();
+        assertThat(attempts.retryLater(id, LEASE, 503, "HTTP_503", NOW.plusSeconds(60), NOW)).isTrue();
+        Instant secondLease = NOW.plusSeconds(120);
+        assertThat(attempts.claimDue(NOW.plusSeconds(60), secondLease, 10)).contains(id);
+
+        assertThat(attempts.succeeded(id, secondLease, 200, NOW.plusSeconds(61))).isTrue();
+
+        assertThat(row(id)).containsEntry("attempts", 2).containsEntry("total_attempts", 2);
+    }
+
+    @Test
+    void aMerchantRetryStartsANewRoundButKeepsTheTotal() {
+        UUID id = failedRow(0);
+
+        assertThat(merchantRetry(id, merchant)).isEqualTo(1);
+
+        assertThat(row(id)).containsEntry("status", "PENDING").containsEntry("attempts", 0)
+                .containsEntry("total_attempts", 6);
+    }
+
+    @Test
+    void anAdminRetryStartsANewRoundButKeepsTheTotal() {
+        UUID id = failedRow(3);
+
+        Integer changed = new TransactionTemplate(transactionManager).execute(status ->
+                deliveries.resetForRetry(id, NOW));
+        assertThat(changed).isEqualTo(1);
+
+        assertThat(row(id)).containsEntry("status", "PENDING").containsEntry("attempts", 0)
+                .containsEntry("total_attempts", 6);
+    }
+
+    @Test
+    void theNextRoundAddsToTheTotal() {
+        UUID id = failedRow(0);
+        assertThat(merchantRetry(id, merchant)).isEqualTo(1);
+        assertThat(attempts.claimDue(NOW, LEASE, 10)).contains(id);
+
+        assertThat(attempts.retryLater(id, LEASE, 500, "HTTP_500", NOW.plusSeconds(60), NOW)).isTrue();
+
+        assertThat(row(id)).containsEntry("attempts", 1).containsEntry("total_attempts", 7);
+    }
+
+    // ---------- merchant retry count ----------
+
+    @Test
+    void automaticAttemptsNeverChangeTheMerchantRetryCount() {
+        UUID retried = claimedRow();
+        UUID failed = claimedRow();
+        UUID succeeded = claimedRow();
+        for (UUID id : List.of(retried, failed, succeeded)) {
+            setRetryCount(id, 2);
+        }
+
+        assertThat(attempts.retryLater(retried, LEASE, 503, "HTTP_503", NOW.plusSeconds(60), NOW)).isTrue();
+        assertThat(attempts.failed(failed, LEASE, 500, "HTTP_500", true, NOW)).isTrue();
+        assertThat(attempts.succeeded(succeeded, LEASE, 200, NOW)).isTrue();
+
+        for (UUID id : List.of(retried, failed, succeeded)) {
+            assertThat(row(id)).containsEntry("merchant_retry_count", 2);
+        }
+    }
+
+    @Test
+    void aMerchantRetryNeedsTheMerchantsOwnFailedDeliveryWithRetriesLeft() {
+        UUID id = failedRow(2);
+
+        assertThat(merchantRetry(id, UUID.randomUUID())).as("another merchant").isZero();
+        assertThat(merchantRetry(id, merchant)).isEqualTo(1);
+        assertThat(row(id)).containsEntry("status", "PENDING").containsEntry("attempts", 0)
+                .containsEntry("merchant_retry_count", 3);
+
+        assertThat(merchantRetry(id, merchant)).as("not FAILED").isZero();
+        jdbc.update("update webhooks.deliveries set status = 'FAILED', next_attempt_at = null where id = ?", id);
+        assertThat(merchantRetry(id, merchant)).as("limit reached").isZero();
+        assertThat(row(id)).containsEntry("status", "FAILED").containsEntry("merchant_retry_count", 3);
+    }
+
+    @Test
+    void anAdminRetryNeverChangesTheMerchantRetryCount() {
+        UUID id = failedRow(3);
+
+        Integer changed = new TransactionTemplate(transactionManager).execute(status ->
+                deliveries.resetForRetry(id, NOW));
+        assertThat(changed).isEqualTo(1);
+
+        assertThat(row(id)).containsEntry("status", "PENDING").containsEntry("merchant_retry_count", 3);
+    }
+
+    @Test
+    void twoMerchantRetriesAtTheSameMomentCantPassTheLimit() throws Exception {
+        UUID id = failedRow(2);
+        CountDownLatch firstUpdated = new CountDownLatch(1);
+        CountDownLatch commitFirst = new CountDownLatch(1);
+        CompletableFuture<Integer> first = CompletableFuture.supplyAsync(() ->
+                new TransactionTemplate(transactionManager).execute(status -> {
+                    int changed = deliveries.resetForMerchantRetry(id, merchant, 3, NOW);
+                    firstUpdated.countDown();
+                    await(commitFirst); // holds the row lock until released
+                    return changed;
+                }));
+        CompletableFuture<Integer> second;
+        try {
+            assertThat(firstUpdated.await(10, TimeUnit.SECONDS)).isTrue();
+            second = CompletableFuture.supplyAsync(() -> merchantRetry(id, merchant));
+            Thread.sleep(300);
+            assertThat(second).as("waits for the first one's row lock").isNotDone();
+        } finally {
+            commitFirst.countDown();
+        }
+
+        assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(1);
+        assertThat(second.get(10, TimeUnit.SECONDS)).isZero();
+        assertThat(row(id)).containsEntry("status", "PENDING").containsEntry("merchant_retry_count", 3);
+    }
+
     // ---------- helpers ----------
+
+    /**
+     * A FAILED row of {@link #merchant} after one full round (6 attempts) that has had {@code merchantRetries}
+     * merchant retries.
+     */
+    private UUID failedRow(int merchantRetries) {
+        UUID id = pending(NOW);
+        jdbc.update("update webhooks.deliveries set status = 'FAILED', attempts = 6, total_attempts = 6,"
+                + " next_attempt_at = null, merchant_retry_count = ? where id = ?", merchantRetries, id);
+        return id;
+    }
+
+    private void setRetryCount(UUID id, int count) {
+        jdbc.update("update webhooks.deliveries set merchant_retry_count = ? where id = ?", count, id);
+    }
+
+    /** {@link WebhookDeliveryRepository#resetForMerchantRetry} in its own transaction, with the real limit. */
+    private int merchantRetry(UUID id, UUID merchantId) {
+        Integer changed = new TransactionTemplate(transactionManager).execute(status ->
+                deliveries.resetForMerchantRetry(id, merchantId, RetryPolicy.MERCHANT_RETRY_LIMIT, NOW));
+        return changed == null ? 0 : changed;
+    }
 
     private UUID pending(Instant due) {
         return deliveries.saveAndFlush(WebhookDelivery.pending(UUID.randomUUID(), UUID.randomUUID(), merchant,

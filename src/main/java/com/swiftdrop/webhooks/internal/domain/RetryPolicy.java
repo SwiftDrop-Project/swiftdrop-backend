@@ -13,6 +13,8 @@ import java.util.Optional;
 public final class RetryPolicy {
 
     public static final int MAX_ATTEMPTS = 6;
+    /** Retries a merchant may ask for on one delivery; automatic and admin retries don't count. */
+    public static final int MERCHANT_RETRY_LIMIT = 3;
     /** Wait after failed attempt 1, 2, ... 5. */
     static final List<Duration> DELAYS = List.of(Duration.ofMinutes(1), Duration.ofMinutes(5), Duration.ofMinutes(15),
             Duration.ofHours(1), Duration.ofHours(6));
