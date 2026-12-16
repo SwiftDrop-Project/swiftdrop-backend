@@ -155,6 +155,7 @@ class WebhookSchemaTest extends IntegrationTest {
         assertThat(read.getPayload()).isEqualTo(PAYLOAD);
         assertThat(read.getStatus()).isEqualTo(DeliveryStatus.PENDING);
         assertThat(read.getAttempts()).isZero();
+        assertThat(read.getMerchantRetryCount()).isZero();
         assertThat(read.getNextAttemptAt()).isEqualTo(NOW);
         assertThat(read.getLastStatusCode()).isNull();
         assertThat(read.getLastError()).isNull();
@@ -214,6 +215,52 @@ class WebhookSchemaTest extends IntegrationTest {
                 .isInstanceOf(DataIntegrityViolationException.class)
                 .hasMessageContaining("ck_deliveries_event_type");
         insertDelivery("PENDING", "webhook.ping", NOW, null); // the ping is a valid delivery
+    }
+
+    // ---------- merchant retry count (V202612051200) ----------
+
+    @Test
+    void aDeliveryAddedByTheFanOutStartsWithNoMerchantRetries() {
+        UUID id = UUID.randomUUID();
+        transactions.executeWithoutResult(status -> deliveries.insertIfAbsent(id, UUID.randomUUID(),
+                UUID.randomUUID(), UUID.randomUUID(), PARCEL_DELIVERED.wireName(), PAYLOAD, UUID.randomUUID(),
+                "SD2612050001", null, NOW));
+
+        assertThat(deliveries.findById(id).orElseThrow().getMerchantRetryCount()).isZero();
+    }
+
+    @Test
+    void theMerchantRetryCountCantBeNegative() {
+        UUID id = deliveries.saveAndFlush(WebhookDelivery.pending(UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), PARCEL_DELIVERED, PAYLOAD, NOW)).getId();
+
+        assertThatThrownBy(() -> jdbc.update(
+                "update webhooks.deliveries set merchant_retry_count = -1 where id = ?", id))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("ck_deliveries_merchant_retry_count");
+    }
+
+    // ---------- total attempts (V202612051300) ----------
+
+    @Test
+    void aDeliveryAddedByTheFanOutStartsWithNoAttemptsInAll() {
+        UUID id = UUID.randomUUID();
+        transactions.executeWithoutResult(status -> deliveries.insertIfAbsent(id, UUID.randomUUID(),
+                UUID.randomUUID(), UUID.randomUUID(), PARCEL_DELIVERED.wireName(), PAYLOAD, UUID.randomUUID(),
+                "SD2612050002", null, NOW));
+
+        assertThat(deliveries.findById(id).orElseThrow().getTotalAttempts()).isZero();
+    }
+
+    @Test
+    void theTotalAttemptsCantBeNegative() {
+        UUID id = deliveries.saveAndFlush(WebhookDelivery.pending(UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), PARCEL_DELIVERED, PAYLOAD, NOW)).getId();
+
+        assertThatThrownBy(() -> jdbc.update(
+                "update webhooks.deliveries set total_attempts = -1 where id = ?", id))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("ck_deliveries_total_attempts");
     }
 
     @Test

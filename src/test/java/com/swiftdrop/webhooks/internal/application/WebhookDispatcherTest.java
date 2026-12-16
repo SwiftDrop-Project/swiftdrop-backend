@@ -181,7 +181,8 @@ class WebhookDispatcherTest extends IntegrationTest {
         assertThat(dispatcher.dispatchDue()).as("attempt 6").isEqualTo(1);
 
         assertThat(row(delivery)).containsEntry("status", "FAILED").containsEntry("attempts", 6)
-                .containsEntry("last_error", "HTTP_503").containsEntry("next_attempt_at", null);
+                .containsEntry("total_attempts", 6).containsEntry("last_error", "HTTP_503")
+                .containsEntry("next_attempt_at", null);
         assertThat(received).hasSize(6);
         clock.advance(Duration.ofDays(1));
         assertThat(dispatcher.dispatchDue()).as("no automatic attempt after FAILED").isZero();
@@ -290,8 +291,36 @@ class WebhookDispatcherTest extends IntegrationTest {
         assertThat(dispatcher.dispatchDue()).isEqualTo(1);
 
         assertThat(row(ping)).containsEntry("status", "FAILED").containsEntry("attempts", 1)
-                .containsEntry("next_attempt_at", null);
+                .containsEntry("total_attempts", 2).containsEntry("next_attempt_at", null);
         assertThat(received).hasSize(2);
+    }
+
+    @Test
+    void aRetryStartsANewRoundOfAttemptsAndTheTotalKeepsCounting() {
+        answer.set(503);
+        WebhookDelivery delivery = due(subscribe(hookUrl, SECRET), WebhookEventType.PARCEL_DELIVERED);
+        Duration[] waits = {Duration.ofMinutes(1), Duration.ofMinutes(5), Duration.ofMinutes(15), Duration.ofHours(1),
+                Duration.ofHours(6)};
+        for (Duration wait : waits) {
+            dispatcher.dispatchDue();
+            clock.advance(wait);
+        }
+        dispatcher.dispatchDue();
+        assertThat(row(delivery)).containsEntry("status", "FAILED").containsEntry("attempts", 6)
+                .containsEntry("total_attempts", 6);
+        WebhookDeliveryService service = new WebhookDeliveryService(deliveries, subscriptions, payloads, clock);
+
+        clock.advance(WebhookDeliveryService.DEFAULT_COOLDOWN);
+        inTransaction().executeWithoutResult(tx -> service.retry(merchant, delivery.getId()));
+        assertThat(row(delivery)).containsEntry("status", "PENDING").containsEntry("attempts", 0)
+                .containsEntry("total_attempts", 6);
+        assertThat(dispatcher.dispatchDue()).isEqualTo(1);
+
+        // the new round follows the schedule from the start: next attempt in 1 minute, not FAILED at once
+        assertThat(row(delivery)).containsEntry("status", "PENDING").containsEntry("attempts", 1)
+                .containsEntry("total_attempts", 7);
+        assertThat(time(row(delivery).get("next_attempt_at"))).isEqualTo(clock.instant().plus(waits[0]));
+        assertThat(received).hasSize(7);
     }
 
     @Test
@@ -426,7 +455,8 @@ class WebhookDispatcherTest extends IntegrationTest {
         assertThat(dispatcher.dispatchDue()).isEqualTo(1);
 
         assertThat(received).hasSize(2);
-        assertThat(row(delivery)).containsEntry("status", "SUCCEEDED").containsEntry("attempts", 1);
+        assertThat(row(delivery)).containsEntry("status", "SUCCEEDED").containsEntry("attempts", 1)
+                .containsEntry("total_attempts", 2);
     }
 
     @Test

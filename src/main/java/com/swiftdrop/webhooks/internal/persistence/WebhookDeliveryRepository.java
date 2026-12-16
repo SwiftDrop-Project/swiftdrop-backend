@@ -45,6 +45,19 @@ public interface WebhookDeliveryRepository extends JpaRepository<WebhookDelivery
     int resetForRetry(UUID id, Instant now);
 
     /**
+     * A merchant's retry: like {@link #resetForRetry}, but only for the merchant's own FAILED delivery with retries
+     * left, and it counts the retry. Check, change and count are one statement, so two requests at the same moment
+     * can't go past the limit (PostgreSQL re-checks the WHERE on the row after the first one commits). Admin retries
+     * use {@link #resetForRetry} and never change the count. Returns 1 when reset, 0 otherwise.
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = "UPDATE webhooks.deliveries SET status = 'PENDING', attempts = 0, next_attempt_at = :now,"
+            + " updated_at = :now, merchant_retry_count = merchant_retry_count + 1"
+            + " WHERE id = :id AND merchant_id = :merchantId AND status = 'FAILED'"
+            + " AND merchant_retry_count < :limit", nativeQuery = true)
+    int resetForMerchantRetry(UUID id, UUID merchantId, int limit, Instant now);
+
+    /**
      * Adds a PENDING delivery, due at {@code now}, unless this event already has one for this subscription.
      * ON CONFLICT keeps a redelivered RabbitMQ message harmless without failing the transaction (a duplicate insert
      * through JPA would mark the whole transaction for rollback). Returns 1 when added, 0 when already there.
