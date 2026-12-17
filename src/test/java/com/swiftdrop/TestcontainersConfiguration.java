@@ -1,5 +1,7 @@
 package com.swiftdrop;
 
+import java.time.Duration;
+
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.annotation.Bean;
@@ -20,7 +22,8 @@ class TestcontainersConfiguration {
 	@Bean
 	@ServiceConnection
 	RabbitMQContainer rabbitContainer() {
-		return new RabbitMQContainer(DockerImageName.parse("rabbitmq:4-management"));
+		return new RabbitMQContainer(DockerImageName.parse("rabbitmq:4-management"))
+				.withStartupTimeout(Duration.ofSeconds(180));
 	}
 
 }
